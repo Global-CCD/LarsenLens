@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Acoustic Feedback Analyzer</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #121212;
+            color: #ffffff;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        h1 { margin-bottom: 5px; text-align: center; }
+        p.warning { color: #ff5252; font-weight: bold; text-align: center; max-width: 600px; }
+        
+        .controls {
+            background: #1e1e1e;
+            padding: 20px;
+            border-radius: 10px;
+            width: 100%;
+            max-width: 600px;
+            box-sizing: border-box;
+            margin-bottom: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+        
+        button {
+            padding: 15px;
+            font-size: 18px;
+            font-weight: bold;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        #startBtn { background-color: #4CAF50; color: white; }
+        #startBtn:active { background-color: #45a049; }
+        #stopBtn { background-color: #f44336; color: white; display: none; }
+        
+        .slider-container { display: flex; flex-direction: column; }
+        input[type=range] { width: 100%; margin-top: 10px; }
+        
+        .stats {
+            display: flex;
+            justify-content: space-between;
+            background: #1e1e1e;
+            width: 100%;
+            max-width: 600px;
+            padding: 20px;
+            border-radius: 10px;
+            box-sizing: border-box;
+            margin-bottom: 20px;
+            font-size: 1.2rem;
+        }
+        
+        #feedbackStatus { font-weight: bold; color: #4CAF50; }
+        .danger { color: #ff5252 !important; animation: blink 0.5s infinite; }
+        
+        canvas {
+            background-color: #000;
+            border-radius: 10px;
+            width: 100%;
+            max-width: 600px;
+            height: 250px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+
+        @keyframes blink {
+            0% { opacity: 1; }
+            50% { opacity: 0.5; }
+            100% { opacity: 1; }
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Feedback Analyzer</h1>
+    <p class="warning">⚠️ WARNING: Keep volume low to start. Feedback loops can permanently damage speakers.</p>
+
+    <div class="controls">
+        <button id="startBtn">Start Audio Loop</button>
+        <button id="stopBtn">STOP AUDIO</button>
+        
+        <div class="slider-container">
+            <label for="volumeSlider">Output Volume: <span id="volReadout">0%</span></label>
+            <!-- Start volume at 0 for safety -->
+            <input type="range" id="volumeSlider" min="0" max="1" step="0.01" value="0"> 
+        </div>
+    </div>
+
+    <div class="stats">
+        <div>Peak Freq: <span id="peakFreq">0 Hz</span></div>
+        <div id="feedbackStatus">System Safe</div>
+    </div>
+
+    <canvas id="spectrogram"></canvas>
+
+    <script>
+        let audioContext;
+        let mediaStream;
+        let sourceNode;
+        let analyserNode;
+        let gainNode;
+        let animationId;
+
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const volumeSlider = document.getElementById('volumeSlider');
+        const volReadout = document.getElementById('volReadout');
+        const peakFreqDisplay = document.getElementById('peakFreq');
+        const feedbackStatus = document.getElementById('feedbackStatus');
+        
+        const canvas = document.getElementById('spectrogram');
+        const canvasCtx = canvas.getContext('2d');
+        
+        // Setup Canvas Resolution
+        canvas.width = 600;
+        canvas.height = 250;
+
+        // Update Volume Text
+        volumeSlider.addEventListener('input', (e) => {
+            const val = e.target.value;
+            volReadout.innerText = Math.round(val * 100) + '%';
+            if (gainNode) {
+                // Exponential gain ramp for smoother audio volume feeling
+                gainNode.gain.setTargetAtTime(val * val, audioContext.currentTime, 0.05); 
+            }
+        });
+
+        startBtn.addEventListener('click', async () => {
+            try {
+                // Initialize Web Audio API
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // CRITICAL: We must disable the browser's automatic echo cancellation and noise suppression
+                // otherwise the browser will actively block the feedback loop we are trying to measure.
+                mediaStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
+                    }
+                });
+
+                sourceNode = audioContext.createMediaStreamSource(mediaStream);
+                
+                // Create Analyzer for FFT (Frequency Measurement)
+                analyserNode = audioContext.createAnalyser();
+                analyserNode.fftSize = 4096; // Higher number = finer frequency detail (bins)
+                analyserNode.smoothingTimeConstant = 0.5; // Smooths the visualizer jumpiness
+                
+                // Create Gain (Volume Control)
+                gainNode = audioContext.createGain();
+                const initialVol = parseFloat(volumeSlider.value);
+                gainNode.gain.value = initialVol * initialVol;
+
+                // Route the audio: Mic -> Analyzer -> Volume -> Speaker out
+                sourceNode.connect(analyserNode);
+                analyserNode.connect(gainNode);
+                gainNode.connect(audioContext.destination);
+
+                // UI Changes
+                startBtn.style.display = 'none';
+                stopBtn.style.display = 'block';
+                
+                // Start Visualizer Loop
+                analyzeAudio();
+
+            } catch (err) {
+                alert("Microphone access denied or error occurred: " + err.message);
+            }
+        });
+
+        stopBtn.addEventListener('click', () => {
+            if (audioContext) {
+                audioContext.close();
+            }
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+            }
+            cancelAnimationFrame(animationId);
+            
+            startBtn.style.display = 'block';
+            stopBtn.style.display = 'none';
+            feedbackStatus.innerText = "System Safe";
+            feedbackStatus.className = "";
+            canvasCtx.clearRect(0, 0, canvas.width, canvas.height);
+        });
+
+        function analyzeAudio() {
+            animationId = requestAnimationFrame(analyzeAudio);
+
+            const bufferLength = analyserNode.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+            analyserNode.getByteFrequencyData(dataArray);
+
+            // 1. Draw the Real-Time Analyzer (Bar Graph)
+            canvasCtx.fillStyle = 'rgb(0, 0, 0)';
+            canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const barWidth = (canvas.width / bufferLength) * 2.5;
+            let x = 0;
+            let maxAmplitude = 0;
+            let peakIndex = 0;
+
+            for (let i = 0; i < bufferLength; i++) {
+                const barHeight = dataArray[i];
+
+                // Find the loudest frequency bin (Amplitude)
+                if (barHeight > maxAmplitude) {
+                    maxAmplitude = barHeight;
+                    peakIndex = i;
+                }
+
+                // Color mapping: green (low) to red (high)
+                const r = barHeight + (25 * (i / bufferLength));
+                const g = 250 * (1 - (barHeight / 255));
+                const b = 50;
+
+                canvasCtx.fillStyle = `rgb(${r},${g},${b})`;
+                canvasCtx.fillRect(x, canvas.height - barHeight, barWidth, barHeight);
+
+                x += barWidth + 1;
+            }
+
+            // 2. Calculate Specific Frequency of the Peak
+            // Formula: Freq = BinIndex * (SampleRate / FFTSize)
+            const nyquist = audioContext.sampleRate / 2;
+            const peakFrequency = Math.round(peakIndex * (audioContext.sampleRate / analyserNode.fftSize));
+            
+            // Only update readout if there's actual sound
+            if (maxAmplitude > 10) {
+                peakFreqDisplay.innerText = `${peakFrequency} Hz`;
+            }
+
+            // 3. Feedback Detection Logic
+            // Max possible amplitude in getByteFrequencyData is 255. 
+            // If a specific frequency pegs near 255, we are likely in a runaway feedback loop.
+            const feedbackThreshold = 245; 
+
+            if (maxAmplitude > feedbackThreshold && peakFrequency > 100) {
+                feedbackStatus.innerText = "FEEDBACK DETECTED!";
+                feedbackStatus.className = "danger";
+                
+                // Optional Auto-Protect: Automatically lower volume if feedback is detected
+                // uncomment the line below to enable auto-protection
+                // volumeSlider.value = Math.max(0, volumeSlider.value - 0.05); volumeSlider.dispatchEvent(new Event('input'));
+            } else {
+                feedbackStatus.innerText = "System Safe";
+                feedbackStatus.className = "";
+            }
+        }
+    </script>
+</body>
+</html>
